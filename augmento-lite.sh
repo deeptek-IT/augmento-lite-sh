@@ -3,7 +3,14 @@
 ### prerequisites
 # Domains are created
 # user with sudo privileges, need to do "sudo su"
-# Github repo is ready with all the changes.  
+# Github repo is ready with all the changes.
+# Version of augmento should be decided
+# All docker images are pushed to docker repo
+# Blank db is updated and latest dump of blank db should be used. 
+# All variables are updated in the repo
+
+
+# Finally Tag should be ready in augmento-lite repo. 
 
 
 ## Variables
