@@ -9,7 +9,7 @@
 ## Variables
 
 AUGMENTO_VERSION="V-10"
-GIT_REPO_URL="https://github.com/deeptek-IT/augmento-lite.git"
+GIT_REPO_URL="github.com/deeptek-IT/augmento-lite.git"
 GIT_REPO_NAME="augmento-lite"
 GIT_BRANCH="main"
 INSTALLATION_DIRECTORY="/opt/deeptek"
