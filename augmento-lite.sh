@@ -1,221 +1,199 @@
 #!/bin/bash
-
+# Idempotent augmento-lite installer: safe to run multiple times.
+#
 ### prerequisites
 # Domains are created
-# user with sudo privileges, need to do "sudo su"
-# Github repo is ready with all the changes.
+# User with sudo privileges (or run as root)
+# Github repo is ready with all the changes
 # Version of augmento should be decided
 # All docker images are pushed to docker repo
-# Blank db is updated and latest dump of blank db should be used. 
+# Blank db is updated and latest dump of blank db should be used
 # All variables are updated in the repo
+# Finally the tag should be ready in the augmento-lite repo
+#
+# Optional environment variables (to run non-interactively):
+#   GIT_USER, GIT_TOKEN, DOCKER_USER, DOCKER_PASSWORD
+#   AUGMENTO_VERSION   override the version/tag below
+#   FORCE_RERUN=1      ignore "already done" markers and re-run the one-time steps
 
-
-# Finally Tag should be ready in augmento-lite repo. 
-
+set -euo pipefail
 
 ## Variables
-
-AUGMENTO_VERSION="V-11"
+AUGMENTO_VERSION="${AUGMENTO_VERSION:-V-11}"
 GIT_REPO_URL="github.com/deeptek-IT/augmento-lite.git"
 GIT_REPO_NAME="augmento-lite"
 GIT_BRANCH="main"
 INSTALLATION_DIRECTORY="/opt/deeptek"
 
+REPO_DIR="$INSTALLATION_DIRECTORY/$GIT_REPO_NAME"
+STATE_DIR="$INSTALLATION_DIRECTORY/.install_state"
 
+# Use sudo only when not already root
+if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
 
+mkdir -p "$INSTALLATION_DIRECTORY" "$STATE_DIR"
 
+if [ "${FORCE_RERUN:-0}" = "1" ]; then
+    echo "FORCE_RERUN=1: clearing step markers."
+    rm -f "$STATE_DIR"/*.done
+fi
 
-## Git version verification and installation
-if git --version &> /dev/null; then
-    echo "Git is already installed: $(git --version)"
-else
-    echo "Git is not installed. Installing now..."
-    sudo apt update && sudo apt install git -y
+## Helpers
 
-    if git --version &> /dev/null; then
-        echo "Git installed successfully: $(git --version)"
+# Run a command only once; the marker is written only if it succeeds.
+run_once() {
+    local name="$1"; shift
+    if [ -f "$STATE_DIR/$name.done" ]; then
+        echo "[skip] '$name' already completed. (FORCE_RERUN=1 to repeat)"
+        return 0
+    fi
+    echo "[run ] $name"
+    "$@"
+    touch "$STATE_DIR/$name.done"
+}
+
+# Install a package only if its command is missing.
+ensure_pkg() {
+    local cmd="$1" pkg="${2:-$1}"
+    if command -v "$cmd" &> /dev/null; then
+        echo "$cmd is already installed."
     else
-        echo "Git installation failed." >&2
+        echo "$cmd is not installed. Installing..."
+        $SUDO apt-get update -y
+        $SUDO apt-get install -y "$pkg"
+        command -v "$cmd" &> /dev/null || { echo "$cmd installation failed." >&2; exit 1; }
+        echo "$cmd installed successfully."
+    fi
+}
+
+GIT_CREDS_LOADED=false
+load_git_creds() {
+    $GIT_CREDS_LOADED && return 0
+    if [ -z "${GIT_USER:-}" ]; then read -r -p "GitHub username: " GIT_USER; fi
+    if [ -z "${GIT_TOKEN:-}" ]; then read -r -s -p "GitHub token: " GIT_TOKEN; echo; fi
+    GIT_CREDS_LOADED=true
+}
+
+## Git installation
+ensure_pkg git
+
+## Clone (or update) the repo
+if [ -d "$REPO_DIR/.git" ]; then
+    echo "Repository already present at $REPO_DIR."
+else
+    if [ -e "$REPO_DIR" ]; then
+        echo "$REPO_DIR exists but is not a git repository. Move it away and re-run." >&2
         exit 1
     fi
+    load_git_creds
+    cd "$INSTALLATION_DIRECTORY"
+    if git clone --branch "$GIT_BRANCH" --single-branch \
+        "https://${GIT_USER}:${GIT_TOKEN}@${GIT_REPO_URL}" "$GIT_REPO_NAME"; then
+        echo "Repository cloned successfully."
+    else
+        echo "Git clone failed." >&2
+        exit 1
+    fi
+    # Remove the token from the saved remote URL
+    git -C "$REPO_DIR" remote set-url origin "https://${GIT_REPO_URL}"
 fi
 
+cd "$REPO_DIR"
 
+## Check out the requested tag (fetch only if the tag is not known locally)
+if ! git rev-parse -q --verify "refs/tags/$AUGMENTO_VERSION" > /dev/null; then
+    echo "Tag $AUGMENTO_VERSION not found locally; fetching..."
+    load_git_creds
+    git fetch "https://${GIT_USER}:${GIT_TOKEN}@${GIT_REPO_URL}" \
+        "+refs/tags/*:refs/tags/*"
+    git rev-parse -q --verify "refs/tags/$AUGMENTO_VERSION" > /dev/null \
+        || { echo "Tag $AUGMENTO_VERSION does not exist in the repo." >&2; exit 1; }
+fi
 
-
-
-## Cloning the repo
-
-mkdir -p $INSTALLATION_DIRECTORY
-cd $INSTALLATION_DIRECTORY
-
-
-read -p "GitHub username: " GIT_USER
-read -s -p "GitHub token: " GIT_TOKEN
-echo
-
-
-if git clone --branch "$GIT_BRANCH" --single-branch "https://${GIT_USER}:${GIT_TOKEN}@${GIT_REPO_URL}"; then
-    echo "Repository cloned successfully."
+if [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$AUGMENTO_VERSION^{commit}")" ]; then
+    echo "Already on $AUGMENTO_VERSION."
 else
-    echo "Git clone failed." >&2
-    unset GIT_TOKEN
-    exit 1
+    # Fail loudly rather than silently discarding local changes
+    git checkout "refs/tags/$AUGMENTO_VERSION"
 fi
+unset GIT_TOKEN || true
 
-# Remove the token from the saved remote URL
-cd "$(basename "$GIT_REPO_URL" .git)" || exit 1
-git remote set-url origin "https://${GIT_REPO_URL}"
-
-unset GIT_TOKEN
-
-
-cd $GIT_REPO_NAME
-git checkout refs/tags/$AUGMENTO_VERSION
-
-
-
-## Docker version verification and installation
-
-docker_ok=false
-compose_ok=false
-
-if docker --version &> /dev/null; then
-    docker_ok=true
-    echo "Docker is installed: $(docker --version)"
-else
-    echo "Docker is NOT installed."
-fi
-
-if docker compose version &> /dev/null; then
-    compose_ok=true
-    echo "Docker Compose is installed: $(docker compose version)"
-else
-    echo "Docker Compose is NOT installed."
-fi
-
-if $docker_ok && $compose_ok; then
-    echo "Nothing to do."
-    exit 0
-fi
-
-echo "Installing Docker / Docker Compose..."
-
-cd $INSTALLATION_DIRECTORY/$GIT_REPO_NAME || { echo "Directory $INSTALLATION_DIRECTORY/$GIT_REPO_NAME not found." >&2; exit 1; }
-sudo sh install_scripts/docker_docker_compose.sh
-
-# Verify after install
+## Docker installation (only if something is missing)
 if docker --version &> /dev/null && docker compose version &> /dev/null; then
-    echo "Installation successful:"
+    echo "Docker and Docker Compose already installed:"
     docker --version
     docker compose version
 else
-    echo "Installation failed or incomplete." >&2
-    exit 1
+    echo "Installing Docker / Docker Compose..."
+    $SUDO sh "$REPO_DIR/install_scripts/docker_docker_compose.sh"
+    if docker --version &> /dev/null && docker compose version &> /dev/null; then
+        echo "Installation successful."
+    else
+        echo "Docker installation failed or incomplete." >&2
+        exit 1
+    fi
 fi
 
+## Docker login (skipped if already logged in)
+docker_logged_in() {
+    local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+    [ -f "$cfg" ] && grep -q '"auths"' "$cfg" && grep -q 'index.docker.io' "$cfg"
+}
 
-
-
-## Docker login
-
-read -s -p "Docker Hub username: " DOCKER_USER
-read -s -p "Docker Hub password/token for $DOCKER_USER: " DOCKER_PASSWORD
-
-echo
-
-if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USER" --password-stdin; then
-    echo "Docker Hub login successful."
+if docker_logged_in; then
+    echo "Already logged in to Docker Hub."
 else
-    echo "Docker Hub login failed." >&2
-    exit 1
+    if [ -z "${DOCKER_USER:-}" ]; then read -r -p "Docker Hub username: " DOCKER_USER; fi
+    if [ -z "${DOCKER_PASSWORD:-}" ]; then
+        read -r -s -p "Docker Hub password/token for $DOCKER_USER: " DOCKER_PASSWORD; echo
+    fi
+    if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USER" --password-stdin; then
+        echo "Docker Hub login successful."
+    else
+        echo "Docker Hub login failed." >&2
+        exit 1
+    fi
+    unset DOCKER_PASSWORD
 fi
 
-unset DOCKER_PASSWORD
-
-
-
-
-## Starting services
-
-cd $INSTALLATION_DIRECTORY/$GIT_REPO_NAME
+## Starting services (docker compose up -d is already idempotent)
+cd "$REPO_DIR"
 docker compose up -d
 
+## Wait for services to stabilise
+wait_for_services() {
+    local timeout=300 interval=10 elapsed=0
+    while [ "$elapsed" -lt "$timeout" ]; do
+        if ! docker compose ps --format '{{.Status}}' | grep -Eqi 'starting|restarting|unhealthy'; then
+            return 0
+        fi
+        sleep "$interval"
+        elapsed=$((elapsed + interval))
+    done
+    echo "Warning: some services still not healthy after ${timeout}s." >&2
+}
 
-
-## waiting for all services to get stable 
-sleep 300
-
-
-## Adding workflows 
-cd /opt/deeptek/$GIT_REPO_NAME/orch_workflows
-sh adding_workflows.sh
-
-
-
-## Adding credentials to creds service 
-
-cd /opt/deeptek/$GIT_REPO_NAME
-sh add_credentials_in_creds.sh
-
-
-
-
-
-## minio bucket setup
-
-sh minio-bucket-setup.sh
-
-
-
-## creating the backup folder 
-
-cd $INSTALLATION_DIRECTORY
-mkdir -p augmento-backups
-
-
-
-
-## Verify if zip, unzip and rsync installed, if not install it
-
-if zip -v &> /dev/null; then
-    echo "zip is already installed: $(zip -v | sed -n '2p')"
+if [ -f "$STATE_DIR/services_stabilized.done" ]; then
+    # Re-run: just make sure nothing is mid-restart
+    wait_for_services
 else
-    echo "zip is not installed. Installing..."
-    sudo apt install zip -y
-    if zip -v &> /dev/null; then
-        echo "zip installed successfully."
-    else
-        echo "zip installation failed." >&2
-        exit 1
-    fi
+    # First run: full settle time, as in the original script
+    echo "First run: waiting 300s for services to settle..."
+    sleep 300
+    touch "$STATE_DIR/services_stabilized.done"
 fi
 
-# ---- unzip ----
-if unzip -v &> /dev/null; then
-    echo "unzip is already installed: $(unzip -v | head -n 1)"
-else
-    echo "unzip is not installed. Installing..."
-    sudo apt install unzip -y
-    if unzip -v &> /dev/null; then
-        echo "unzip installed successfully."
-    else
-        echo "unzip installation failed." >&2
-        exit 1
-    fi
-fi
+## One-time setup steps (each is skipped on re-runs once it has succeeded)
+run_once add_workflows         bash -c "cd '$REPO_DIR/orch_workflows' && sh adding_workflows.sh"
+run_once add_credentials       bash -c "cd '$REPO_DIR' && sh add_credentials_in_creds.sh"
+run_once minio_bucket_setup    bash -c "cd '$REPO_DIR' && sh minio-bucket-setup.sh"
 
-# ---- rsync ----
-if rsync --version &> /dev/null; then
-    echo "rsync is already installed: $(rsync --version | head -n 1)"
-else
-    echo "rsync is not installed. Installing..."
-    sudo apt install rsync -y
-    if rsync --version &> /dev/null; then
-        echo "rsync installed successfully."
-    else
-        echo "rsync installation failed." >&2
-        exit 1
-    fi
-fi
+## Backup folder
+mkdir -p "$INSTALLATION_DIRECTORY/augmento-backups"
 
+## Utilities
+ensure_pkg zip
+ensure_pkg unzip
+ensure_pkg rsync
+
+echo "Augmento $AUGMENTO_VERSION installation/update complete."
